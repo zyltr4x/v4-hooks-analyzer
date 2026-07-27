@@ -81,6 +81,16 @@ Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of th
 - [ ] **v0.5**: JSON output for CI/automation pipelines
 - [ ] **v1.0**: Multi-chain support (Base, Arbitrum, Optimism, Polygon)
 
+## Donate
+
+If this tool saves you from a rugged hook or helps your audit, consider buying me a coffee ☕
+
+```
+0x522F1288B68B1B892c81C1D5734ccc355e58896A
+```
+
+ETH / ERC-20 on any chain. Every contribution funds more features, more chains, more security research.
+
 ## License
 
 MIT
