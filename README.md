@@ -2,19 +2,27 @@
 
 **CLI security analyzer for Uniswap V4 hook contracts.**
 
-Analyzes deployed hook contracts on Ethereum mainnet — detects which V4 callbacks are implemented, disassembles bytecode, and flags security risks before you interact with a pool.
+Analyzes deployed hook contracts on Ethereum mainnet — detects which V4 callbacks are implemented (via both address bit flags **and** bytecode selector matching), disassembles EVM bytecode, flags security risks, and detects upgradeable proxy patterns.
 
 ## Features
 
-- **Callback detection** via address bit flags (the canonical V4 approach — `address & 0x3FFF`)
+### v0.2
+- **Dual detection**: address bit flags (canonical V4 method — `address & 0x3FFF`)
+  **and** bytecode selector scanning (14 real keccak256 selectors)
 - **EVM disassembly** — parses ~40 opcodes, identifies CALL, SSTORE, SELFDESTRUCT
-- **Risk heuristics** — 7 pattern checks per callback:
+- **7 risk heuristics** per callback:
   - Selfdestruct (critical)
   - DELEGATECALL / proxy behavior (critical)
   - Reentrancy (state change after external call)
   - External calls during swap/donate
   - TIMESTAMP/NUMBER dependency (MEV vector)
   - Delta capability warnings
+- **EIP-1967 proxy detection** — identifies upgradeable implementation slots
+  with separate severity category; flags that scans are **point-in-time only**
+- **Clear disclaimers** about:
+  - Address flags vs code behavior (flags ≠ code safety)
+  - Static analysis limitations (runtime-only malicious paths)
+  - Upgradeable proxies (implementation can change post-scan)
 - **Color-coded reports** — scores from 0-100 per callback, final verdict
 
 ## Quick Start
@@ -28,33 +36,9 @@ cargo run -- 0x4440854B2d02C57A0Dc5c58b7A884562D875c0c4 \
 cargo run -- <ADDRESS> -r "https://eth.merkle.io"
 ```
 
-## Example Output
-
-```
-╔══════════════════════════════════════════════════╗
-║      Uniswap V4 Hook Security Analyzer v0.1      ║
-╚══════════════════════════════════════════════════╝
-
-📄 Contract Overview
-  Address:         0x4440854B2d02C57A0Dc5c58b7A884562D875c0c4
-  Code size:       10180 bytes (9.9 KB)
-  Instructions:    4386
-
-🔍 Detected Hook Callbacks (via address flags)
-  BEFORE_SWAP | AFTER_SWAP | BEFORE_DONATE | ...
-
-⚠️  Contract-Wide Risks
-  [MEDIUM] Contract has 13 external call sites
-
-📊 Summary
-  ✅ 0 critical severity
-  ✅ 0 high severity
-  ✅ LOW RISK — No critical or high-severity findings
-```
-
 ## How Hook Detection Works
 
-Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of their deployed address**. This is the canonical detection method used by the PoolManager itself:
+Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of their deployed address**. Additionally, the bytecode is scanned for PUSH4+EQ+JUMPI dispatcher patterns matching known 4-byte selectors.
 
 | Bit | Callback | Risk |
 |-----|----------|------|
@@ -73,12 +57,20 @@ Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of th
 | 1   | afterAddLiquidityReturnDelta | Medium |
 | 0   | afterRemoveLiquidityReturnDelta | Medium |
 
+## ⚠️ Important Caveats
+
+**Address flags ≠ code behavior.** The address bits tell you which callbacks a hook *may* execute (checked by PoolManager at initialization). They do NOT tell you what the callback code actually does. A hook with only beforeSwap/afterSwap flags can still be fully malicious within that scope.
+
+**Static analysis is point-in-time.** A hook that limits malicious behaviour based on runtime state (e.g. only after block N, above a balance threshold) may appear clean. For upgradeable hooks (EIP-1967 or similar), the implementation can change between scan and interaction. Treat a clean scan as a starting point, not a guarantee.
+
 ## Roadmap
 
-- [ ] **v0.2**: Per-callback bytecode isolation (disassemble only the relevant code paths)
-- [ ] **v0.3**: ABI integration via Etherscan for signature matching
-- [ ] **v0.4**: Flash loan risk analysis + oracle manipulation detection
-- [ ] **v0.5**: JSON output for CI/automation pipelines
+- [x] **v0.1**: Initial release — address flag detection, EVM disassembly, 7 risk heuristics
+- [x] **v0.2**: Bytecode selector matching, EIP-1967 proxy detection, dual detection display, user caveats
+- [ ] **v0.3**: Per-callback bytecode isolation (disassemble only the relevant code paths)
+- [ ] **v0.4**: ABI integration via Etherscan for signature matching
+- [ ] **v0.5**: Flash loan risk analysis + oracle manipulation detection
+- [ ] **v0.6**: JSON output for CI/automation pipelines
 - [ ] **v1.0**: Multi-chain support (Base, Arbitrum, Optimism, Polygon)
 
 ## Donate

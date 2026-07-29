@@ -1,6 +1,6 @@
 [package]
 name = "v4-hooks-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "CLI security analyzer for Uniswap V4 hook contracts"
 
@@ -14,3 +14,4 @@ eyre = "0.6"
 hex = "0.4"
 comfy-table = "7"
 colored = "2"
+

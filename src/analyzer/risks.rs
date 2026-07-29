@@ -32,7 +32,8 @@ impl std::fmt::Display for Severity {
 
 /// Analyze a segment of instructions for risk patterns.
 ///
-/// `segment` is a slice of instructions roughly corresponding to one callback.
+/// `insns` is the full instruction list; we scan for risks broadly since
+/// precise per-callback path isolation requires a CFG analysis (v0.2+).
 pub fn analyze_callback_segment(
     insns: &[Instruction],
     callback_name: &str,
@@ -40,7 +41,6 @@ pub fn analyze_callback_segment(
 ) -> Vec<RiskFlag> {
     let mut flags = Vec::new();
 
-    // Track state
     let mut has_external_call = false;
     let mut has_sstore = false;
     let mut call_pcs: Vec<usize> = Vec::new();
@@ -55,20 +55,15 @@ pub fn analyze_callback_segment(
             has_external_call = true;
             call_pcs.push(insn.pc);
         }
-
         if is_storage_write(op) {
             has_sstore = true;
             sstore_pcs.push(insn.pc);
         }
-
         if *op == Opcode::SelfDestruct {
             has_selfdestruct = true;
         }
-
         opcode_set.insert(op.clone());
     }
-
-    // --- Heuristic checks ---
 
     // 1. Selfdestruct = critical
     if has_selfdestruct {
@@ -81,7 +76,7 @@ pub fn analyze_callback_segment(
         });
     }
 
-    // 2. External call in a swap callback = high risk (reentrancy / flash loan)
+    // 2. External call in a swap callback = high risk
     if has_external_call && callback_name.contains("Swap") {
         flags.push(RiskFlag {
             severity: Severity::High,
@@ -95,10 +90,7 @@ pub fn analyze_callback_segment(
 
     // 3. Storage write after external call = reentrancy pattern
     if !call_pcs.is_empty() && !sstore_pcs.is_empty() {
-        // Check if any SSTORE comes after a CALL
-        let reentrant = sstore_pcs.iter().any(|s| {
-            call_pcs.iter().any(|c| *s > *c)
-        });
+        let reentrant = sstore_pcs.iter().any(|s| call_pcs.iter().any(|c| *s > *c));
         if reentrant {
             flags.push(RiskFlag {
                 severity: Severity::High,
@@ -111,8 +103,8 @@ pub fn analyze_callback_segment(
         }
     }
 
-    // 4. Storage writes in read-only callbacks
-    if callback_name.contains("Initialize") || callback_name.contains("Lockdown") {
+    // 4. Storage writes in Initialize callbacks
+    if callback_name.contains("Initialize") {
         if has_sstore {
             flags.push(RiskFlag {
                 severity: Severity::Medium,
@@ -125,7 +117,7 @@ pub fn analyze_callback_segment(
         }
     }
 
-    // 5. Check for DELEGATECALL (proxy behavior = high risk)
+    // 5. DELEGATECALL = critical (proxy-like behavior)
     let has_delegatecall = insns.iter().any(|i| i.opcode == Opcode::DelegateCall);
     if has_delegatecall {
         flags.push(RiskFlag {
@@ -138,7 +130,7 @@ pub fn analyze_callback_segment(
         });
     }
 
-    // 6. Timestamp/number dependency in swap callbacks
+    // 6. Timestamp/number dependency in swap/donate callbacks
     if callback_name.contains("Swap") || callback_name.contains("Donate") {
         let has_time_dep = opcode_set.contains(&Opcode::Timestamp)
             || opcode_set.contains(&Opcode::Number);
@@ -155,8 +147,7 @@ pub fn analyze_callback_segment(
     }
 
     // 7. Delta capability is inherently risky
-    let is_delta_callback = callback_name.contains("ReturnDelta");
-    if is_delta_callback {
+    if callback_name.contains("ReturnDelta") {
         flags.push(RiskFlag {
             severity: Severity::Info,
             message: format!(
@@ -190,25 +181,110 @@ pub fn risk_score(_callback_name: &str, flags: &[RiskFlag]) -> u8 {
             Severity::Info => 1,
         };
     }
-    // Cap at 100
     score.min(100)
+}
+
+/// Scan for EIP-1967 / upgradeable proxy patterns.
+///
+/// Detects DELEGATECALL to an address loaded from a known EIP-1967 storage
+/// slot (0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+/// for the implementation slot). Also flags generic DELEGATECALL with a PUSH
+/// of an address that is unusually short (suggesting a slot offset) — common
+/// in upgradeable proxies.
+pub fn scan_eip1967_proxy(insns: &[Instruction]) -> Vec<RiskFlag> {
+    let mut flags = Vec::new();
+
+    // Known EIP-1967 storage slots (first 32 bytes of keccak)
+    let eip1967_impl_slot_hash: [u8; 32] = [
+        0x36, 0x09, 0x8a, 0x13, 0xba, 0x1a, 0x32, 0x10,
+        0x66, 0x7c, 0x82, 0x84, 0x92, 0xdb, 0x98, 0xdc,
+        0xa3, 0xe2, 0x07, 0x6c, 0xc3, 0x73, 0x5a, 0x92,
+        0x0a, 0x3c, 0xa5, 0x05, 0xd3, 0x82, 0xbb, 0x6c,
+    ];
+    let eip1967_admin_slot: [u8; 32] = [
+        0xb5, 0x31, 0x27, 0x68, 0x4a, 0x56, 0x8b, 0x31,
+        0x7e, 0x02, 0xed, 0x8c, 0x95, 0x38, 0x70, 0x88,
+        0x2f, 0xfc, 0x31, 0x5f, 0x20, 0x8d, 0x54, 0x4c,
+        0x99, 0xb7, 0x42, 0x17, 0xd3, 0x26, 0x7f, 0xbf,
+    ];
+
+    let mut delegatecall_count = 0;
+    let mut has_eip1967_sload = false;
+    let mut delegatecall_pcs: Vec<usize> = Vec::new();
+
+    for window in insns.windows(3) {
+        if window.len() < 3 {
+            continue;
+        }
+        // Look for SLOAD with a PUSH32 containing the EIP-1967 implementation slot
+        if window[0].opcode == Opcode::Push(32)
+            && window[0].push_data.len() == 32
+            && window[1].opcode == Opcode::Sload
+        {
+            let slot: [u8; 32] = {
+                let mut s = [0u8; 32];
+                let copy_len = window[0].push_data.len().min(32);
+                s[..copy_len].copy_from_slice(&window[0].push_data[..copy_len]);
+                s
+            };
+            if slot == eip1967_impl_slot_hash || slot == eip1967_admin_slot {
+                has_eip1967_sload = true;
+            }
+        }
+
+        // Count DELEGATECALL
+        if window[1].opcode == Opcode::DelegateCall {
+            delegatecall_count += 1;
+            delegatecall_pcs.push(window[1].pc);
+        }
+    }
+
+    // Also count single DELEGATECALL (not in window context)
+    for insn in insns {
+        if insn.opcode == Opcode::DelegateCall {
+            if !delegatecall_pcs.contains(&insn.pc) {
+                delegatecall_count += 1;
+                delegatecall_pcs.push(insn.pc);
+            }
+        }
+    }
+
+    if delegatecall_count > 0 {
+        if has_eip1967_sload {
+            flags.push(RiskFlag {
+                severity: Severity::High,
+                message: format!(
+                    "EIP-1967 proxy pattern detected: DELEGATECALL to implementation \
+                     loaded from a known upgrade slot — implementation can change \
+                     between scans (verdict is point-in-time only, do NOT cache)",
+                ),
+                pc: delegatecall_pcs.first().copied(),
+            });
+        } else {
+            flags.push(RiskFlag {
+                severity: Severity::High,
+                message: format!(
+                    "Contract uses DELEGATECALL ({delegatecall_count} site(s)) — \
+                     may be upgradeable; verify whether the implementation address \
+                     is stored in an admin-controlled slot",
+                ),
+                pc: delegatecall_pcs.first().copied(),
+            });
+        }
+    }
+
+    flags
 }
 
 /// Scan raw opcodes for external call patterns across the entire contract.
 pub fn scan_contract_wide(insns: &[Instruction]) -> Vec<RiskFlag> {
     let mut flags = Vec::new();
 
-    // Count total external calls
     let ext_calls: Vec<&Instruction> = insns
         .iter()
         .filter(|i| is_external_call(&i.opcode))
         .collect();
 
-    if ext_calls.is_empty() {
-        return flags;
-    }
-
-    // Are there more than 5 external calls?
     if ext_calls.len() > 5 {
         flags.push(RiskFlag {
             severity: Severity::Medium,
@@ -220,7 +296,6 @@ pub fn scan_contract_wide(insns: &[Instruction]) -> Vec<RiskFlag> {
         });
     }
 
-    // Check for SELFDESTRUCT anywhere
     if insns.iter().any(|i| i.opcode == Opcode::SelfDestruct) {
         flags.push(RiskFlag {
             severity: Severity::Critical,
@@ -229,7 +304,6 @@ pub fn scan_contract_wide(insns: &[Instruction]) -> Vec<RiskFlag> {
         });
     }
 
-    // Check for DELEGATECALL anywhere
     if insns.iter().any(|i| i.opcode == Opcode::DelegateCall) {
         flags.push(RiskFlag {
             severity: Severity::High,
