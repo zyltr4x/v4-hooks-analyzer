@@ -1,1 +1,7 @@
 /target
+
+# Local-only (agent guidance + orchestration tooling)
+/AGENTS.md
+/CLAUDE.md
+/contracts
+/scripts
