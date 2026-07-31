@@ -161,10 +161,7 @@ pub fn build_selector_map() -> HashMap<[u8; 4], &'static HookCallback> {
 /// and afterSwap flags can still be fully malicious within that scope.
 pub fn detect_callbacks_from_address(address: &str) -> Vec<&'static HookCallback> {
     let flags = parse_address_flags(address);
-    ALL_HOOKS
-        .iter()
-        .filter(|h| flags & h.flag != 0)
-        .collect()
+    ALL_HOOKS.iter().filter(|h| flags & h.flag != 0).collect()
 }
 
 /// Get the raw flags value from a hook address.

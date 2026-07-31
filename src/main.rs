@@ -1,7 +1,7 @@
-mod cli;
 mod analyzer;
-mod rpc;
+mod cli;
 mod report;
+mod rpc;
 
 use clap::Parser;
 use cli::Cli;
@@ -22,12 +22,7 @@ async fn main() -> Result<()> {
     let detected_flags = analyzer::callbacks::detect_callbacks_from_address(&cli.address);
 
     // 4. Analyze and report
-    report::printer::print_report(
-        &cli.address,
-        bytecode.len(),
-        &insns,
-        &detected_flags,
-    );
+    report::printer::print_report(&cli.address, bytecode.len(), &insns, &detected_flags);
 
     Ok(())
 }

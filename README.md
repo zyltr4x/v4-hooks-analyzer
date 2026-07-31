@@ -6,6 +6,18 @@ Analyzes deployed hook contracts on Ethereum mainnet — detects which V4 callba
 
 ## Features
 
+### v0.3
+- **Per-callback bytecode isolation** — each detected callback's risk
+  analysis now runs on its own isolated code path (from the dispatcher
+  JUMPDEST to its terminator) instead of scanning the whole contract.
+  Eliminates false positives where one callback's SSTORE/CALL flagged
+  unrelated callbacks.
+- **Real dispatcher jumpdest capture** — `find_dispatcher_jumpdests`
+  now parses the `PUSH4 selector → EQ → PUSH2 dest → JUMPI` pattern and
+  records the actual handler entry PC (previously hardcoded to 0).
+- **Unit tests** for dispatcher parsing and segment isolation on
+  synthetic bytecode.
+
 ### v0.2
 - **Dual detection**: address bit flags (canonical V4 method — `address & 0x3FFF`)
   **and** bytecode selector scanning (14 real keccak256 selectors)
@@ -67,7 +79,7 @@ Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of th
 
 - [x] **v0.1**: Initial release — address flag detection, EVM disassembly, 7 risk heuristics
 - [x] **v0.2**: Bytecode selector matching, EIP-1967 proxy detection, dual detection display, user caveats
-- [ ] **v0.3**: Per-callback bytecode isolation (disassemble only the relevant code paths)
+- [x] **v0.3**: Per-callback bytecode isolation (disassemble only the relevant code paths)
 - [ ] **v0.4**: ABI integration via Etherscan for signature matching
 - [ ] **v0.5**: Flash loan risk analysis + oracle manipulation detection
 - [ ] **v0.6**: JSON output for CI/automation pipelines

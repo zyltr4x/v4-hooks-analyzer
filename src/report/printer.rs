@@ -1,8 +1,8 @@
-use crate::analyzer::bytecode::{find_dispatcher_jumpdests, Instruction, Opcode};
+use crate::analyzer::bytecode::{self, find_dispatcher_jumpdests, Instruction, Opcode};
 use crate::analyzer::callbacks::{build_selector_map, HookCallback};
 use crate::analyzer::risks::{
-    analyze_callback_segment, risk_score, scan_contract_wide, scan_eip1967_proxy,
-    RiskFlag, Severity,
+    analyze_callback_segment, risk_score, scan_contract_wide, scan_eip1967_proxy, RiskFlag,
+    Severity,
 };
 use colored::*;
 use comfy_table::{Cell, CellAlignment, Color, Table};
@@ -22,7 +22,7 @@ pub fn print_report(
     );
     println!(
         "{}",
-        "║         Uniswap V4 Hook Security Analyzer v0.2                   ║".cyan()
+        "║         Uniswap V4 Hook Security Analyzer v0.3                   ║".cyan()
     );
     println!(
         "{}",
@@ -43,7 +43,12 @@ pub fn print_report(
     println!("  Dispatcher paths: {}", dispatcher_matches.len());
 
     // ── ⚠️  Address vs Code Disclaimer ──────────────────────
-    println!("\n{}", "⚠️  Important: Address Flags vs Code Behavior".bold().yellow());
+    println!(
+        "\n{}",
+        "⚠️  Important: Address Flags vs Code Behavior"
+            .bold()
+            .yellow()
+    );
     println!(
         "  {}",
         "The address bits tell you which callbacks this hook is *permitted*".dimmed()
@@ -66,7 +71,13 @@ pub fn print_report(
     );
 
     // ── Address Flag Detection ──────────────────────────────
-    println!("\n{}", "🔍 Hook Callbacks (detected via address flags)".bold().white().underline());
+    println!(
+        "\n{}",
+        "🔍 Hook Callbacks (detected via address flags)"
+            .bold()
+            .white()
+            .underline()
+    );
 
     if flag_callbacks.is_empty() {
         println!("  No V4 hook callbacks flagged in address bits.");
@@ -76,7 +87,11 @@ pub fn print_report(
         println!(
             "  Address flags:  0x{:04x}  ({})\n",
             flag_bits,
-            flag_callbacks.iter().map(|h| h.name).collect::<Vec<_>>().join(", ")
+            flag_callbacks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
 
         let mut table = Table::new();
@@ -87,7 +102,11 @@ pub fn print_report(
         ]);
 
         for hook in flag_callbacks {
-            let delta = if hook.delta_capable { "⚠️ YES" } else { "—" };
+            let delta = if hook.delta_capable {
+                "⚠️ YES"
+            } else {
+                "—"
+            };
             let wt = match hook.risk_weight {
                 0..=3 => Cell::new(format!("{}", hook.risk_weight)).fg(Color::Green),
                 4..=6 => Cell::new(format!("{}", hook.risk_weight)).fg(Color::Yellow),
@@ -95,7 +114,11 @@ pub fn print_report(
             };
             table.add_row(vec![
                 Cell::new(hook.name).fg(Color::Cyan),
-                Cell::new(delta).fg(if hook.delta_capable { Color::Yellow } else { Color::White }),
+                Cell::new(delta).fg(if hook.delta_capable {
+                    Color::Yellow
+                } else {
+                    Color::White
+                }),
                 wt,
             ]);
         }
@@ -114,8 +137,18 @@ pub fn print_report(
                 let sel: [u8; 4] = window[0].push_data[..4].try_into().unwrap_or([0; 4]);
                 if let Some(hook) = sel_map.get(&sel) {
                     if !detected.iter().any(|(h, _)| h.name == hook.name) {
-                        let flags = analyze_callback_segment(insns, hook.name, &sel);
-                        detected.push((*hook, flags));
+                        if let Some((_, jumpdest)) =
+                            dispatcher_matches.iter().find(|(s, _)| *s == sel)
+                        {
+                            let segment = bytecode::extract_callback_segment(
+                                insns,
+                                *jumpdest,
+                                sel,
+                                &dispatcher_matches,
+                            );
+                            let flags = analyze_callback_segment(segment, hook.name, &sel);
+                            detected.push((*hook, flags));
+                        }
                     }
                 }
             }
@@ -123,17 +156,25 @@ pub fn print_report(
     }
 
     // Also check dispatcher matches
-    for (sel, _jumpdest) in &dispatcher_matches {
+    for (sel, jumpdest) in &dispatcher_matches {
         if let Some(hook) = sel_map.get(sel) {
             if !detected.iter().any(|(h, _)| h.name == hook.name) {
-                let flags = analyze_callback_segment(insns, hook.name, sel);
+                let segment =
+                    bytecode::extract_callback_segment(insns, *jumpdest, *sel, &dispatcher_matches);
+                let flags = analyze_callback_segment(segment, hook.name, sel);
                 detected.push((*hook, flags));
             }
         }
     }
 
     if !detected.is_empty() {
-        println!("\n{}", "🔬 Bytecode Analysis (disassembly)".bold().white().underline());
+        println!(
+            "\n{}",
+            "🔬 Bytecode Analysis (disassembly)"
+                .bold()
+                .white()
+                .underline()
+        );
 
         let mut table = Table::new();
         table.set_header(vec![
@@ -160,9 +201,17 @@ pub fn print_report(
                 Some(_) => format!(
                     "{} flags ({} critical, {} high)",
                     flags.len(),
-                    flags.iter().filter(|f| f.severity == Severity::Critical).count(),
-                    flags.iter().filter(|f| f.severity == Severity::High).count(),
-                ).yellow().to_string(),
+                    flags
+                        .iter()
+                        .filter(|f| f.severity == Severity::Critical)
+                        .count(),
+                    flags
+                        .iter()
+                        .filter(|f| f.severity == Severity::High)
+                        .count(),
+                )
+                .yellow()
+                .to_string(),
                 None => "Unknown".dimmed().to_string(),
             };
 
@@ -180,14 +229,21 @@ pub fn print_report(
     // ── ⚠️  EIP-1967 Proxy Detection ───────────────────────
     let proxy_flags = scan_eip1967_proxy(insns);
     if !proxy_flags.is_empty() {
-        println!("\n{}", "🔄 Proxy / Upgradeability Analysis".bold().white().underline());
+        println!(
+            "\n{}",
+            "🔄 Proxy / Upgradeability Analysis"
+                .bold()
+                .white()
+                .underline()
+        );
         println!(
             "  {}",
             "The verdict below is only valid for the code deployed at scan time.".dimmed()
         );
         println!(
             "  {}",
-            "An upgradeable hook's implementation can change between scan and interaction.".dimmed()
+            "An upgradeable hook's implementation can change between scan and interaction."
+                .dimmed()
         );
 
         for flag in &proxy_flags {
@@ -224,7 +280,10 @@ pub fn print_report(
 
     // ── Detailed Callback Analysis ──────────────────────────
     if !detected.is_empty() {
-        println!("\n{}", "📋 Detailed Callback Analysis".bold().white().underline());
+        println!(
+            "\n{}",
+            "📋 Detailed Callback Analysis".bold().white().underline()
+        );
 
         for (hook, flags) in &detected {
             println!("\n  {}", format!("▶ {}", hook.name).bold().cyan());

@@ -228,19 +228,25 @@ pub fn disassemble(bytecode: &[u8]) -> Vec<Instruction> {
     instructions
 }
 
-/// Scan for PUSH4 <selector> EQ JUMPI dispatcher patterns.
+/// Scan for PUSH4 <selector> EQ PUSH2 <dest> JUMPI dispatcher patterns.
 pub fn find_dispatcher_jumpdests(insns: &[Instruction]) -> Vec<([u8; 4], usize)> {
     let mut results = Vec::new();
 
-    for window in insns.windows(3) {
-        if window.len() < 3 {
+    for window in insns.windows(4) {
+        if window.len() < 4 {
             continue;
         }
         if let Opcode::Push(4) = &window[0].opcode {
             if window[0].push_data.len() == 4 {
                 let sel: [u8; 4] = window[0].push_data[..4].try_into().unwrap();
-                if window[1].opcode == Opcode::Eq && window[2].opcode == Opcode::Jumpi {
-                    results.push((sel, 0));
+                if window[1].opcode == Opcode::Eq
+                    && matches!(window[2].opcode, Opcode::Push(2))
+                    && window[3].opcode == Opcode::Jumpi
+                {
+                    if let Some(dest) = window[2].push_data.get(0..2) {
+                        let jumpdest = u16::from_be_bytes([dest[0], dest[1]]) as usize;
+                        results.push((sel, jumpdest));
+                    }
                 }
             }
         }
@@ -260,4 +266,160 @@ pub fn is_external_call(op: &Opcode) -> bool {
 /// Check if an opcode writes to storage.
 pub fn is_storage_write(op: &Opcode) -> bool {
     *op == Opcode::Sstore
+}
+
+/// Extract the isolated code path for a specific callback handler.
+///
+/// Starting from the given jumpdest PC, collect all instructions until:
+/// - STOP, RETURN, REVERT, or INVALID (terminator)
+/// - A JUMPDEST that is the known entry point of a *different* selector
+/// - End of instructions
+///
+/// JUMPDESTs that are not known dispatcher targets (internal branches of
+/// the callback itself) do NOT terminate the segment.
+pub fn extract_callback_segment<'a>(
+    insns: &'a [Instruction],
+    jumpdest: usize,
+    current_selector: [u8; 4],
+    all_dispatcher_jumpdests: &[([u8; 4], usize)],
+) -> &'a [Instruction] {
+    // Convert the bytecode PC of the jumpdest into an instruction index.
+    let start = match insns.iter().position(|insn| insn.pc == jumpdest) {
+        Some(idx) => idx,
+        None => return &[],
+    };
+
+    // Instruction indices of the entry points of other callbacks.
+    let other_entry_indices: Vec<usize> = all_dispatcher_jumpdests
+        .iter()
+        .filter(|(sel, _)| *sel != current_selector)
+        .filter_map(|(_, dest)| insns.iter().position(|insn| insn.pc == *dest))
+        .collect();
+
+    let mut i = start;
+    while i < insns.len() {
+        let op = &insns[i].opcode;
+        if is_terminator(op) {
+            // Include the terminator, then stop.
+            i += 1;
+            break;
+        }
+        if other_entry_indices.contains(&i) {
+            break;
+        }
+        i += 1;
+    }
+
+    &insns[start..i]
+}
+
+/// Check if an opcode is a terminator (STOP, RETURN, REVERT, INVALID).
+pub fn is_terminator(op: &Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Stop | Opcode::Return | Opcode::Revert | Opcode::Invalid
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a synthetic contract with a dispatcher and two handlers:
+    /// sel A handler does SSTORE then STOP; sel B handler just RETURNs.
+    /// Handlers are placed AFTER the dispatcher block, with internal
+    /// JUMPDESTs in between to prove they do not terminate the segment.
+    fn synthetic_contract() -> Vec<u8> {
+        let sel_a: [u8; 4] = [0xaa, 0xbb, 0xcc, 0x01];
+        let sel_b: [u8; 4] = [0xaa, 0xbb, 0xcc, 0x02];
+        // Layout (byte offsets):
+        // 0x00: PUSH4 sel_a EQ PUSH2 <dest_a> JUMPI
+        // 0x0a: PUSH4 sel_b EQ PUSH2 <dest_b> JUMPI
+        // 0x14: PUSH1 0x00 PUSH1 0x00 REVERT  (fallback)
+        // dest_a = 0x19: JUMPDEST SSTORE JUMPDEST STOP
+        // dest_b = 0x1d: JUMPDEST PUSH1 0x00 RETURN
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x63]); // PUSH4
+        code.extend_from_slice(&sel_a);
+        code.push(0x14); // EQ
+        code.push(0x61); // PUSH2
+        code.extend_from_slice(&[0x00, 0x19]); // dest_a
+        code.push(0x57); // JUMPI
+
+        code.extend_from_slice(&[0x63]);
+        code.extend_from_slice(&sel_b);
+        code.push(0x14); // EQ
+        code.push(0x61); // PUSH2
+        code.extend_from_slice(&[0x00, 0x1d]); // dest_b
+        code.push(0x57); // JUMPI
+
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // PUSH1 0 PUSH1 0 REVERT
+
+        code.extend_from_slice(&[0x5b]); // JUMPDEST @0x19
+        code.push(0x55); // SSTORE
+        code.extend_from_slice(&[0x5b]); // JUMPDEST (internal branch!)
+        code.push(0x00); // STOP
+
+        code.extend_from_slice(&[0x5b]); // JUMPDEST @0x1d
+        code.extend_from_slice(&[0x60, 0x00]); // PUSH1 0
+        code.push(0xf3); // RETURN
+
+        code
+    }
+
+    #[test]
+    fn dispatcher_captures_real_jumpdests() {
+        let insns = disassemble(&synthetic_contract());
+        let matches = find_dispatcher_jumpdests(&insns);
+        assert_eq!(matches.len(), 2, "expected 2 dispatcher matches");
+        assert_eq!(matches[0].0, [0xaa, 0xbb, 0xcc, 0x01]);
+        assert_eq!(matches[0].1, 0x19, "must capture real jumpdest PC, not 0");
+        assert_eq!(matches[1].0, [0xaa, 0xbb, 0xcc, 0x02]);
+        assert_eq!(matches[1].1, 0x1d);
+    }
+
+    #[test]
+    fn isolates_callback_segment_to_its_handler() {
+        let insns = disassemble(&synthetic_contract());
+        let matches = find_dispatcher_jumpdests(&insns);
+
+        let seg_a = extract_callback_segment(&insns, matches[0].1, matches[0].0, &matches);
+        assert!(
+            seg_a.iter().any(|i| i.opcode == Opcode::Sstore),
+            "segment A must contain SSTORE"
+        );
+        assert!(
+            seg_a.iter().any(|i| i.opcode == Opcode::Stop),
+            "segment A must contain STOP"
+        );
+        assert!(
+            !seg_a.iter().any(|i| i.opcode == Opcode::Return),
+            "segment A must NOT leak into handler B"
+        );
+        assert!(
+            seg_a
+                .iter()
+                .filter(|i| i.opcode == Opcode::Jumpdest)
+                .count()
+                >= 2,
+            "internal JUMPDESTs must not terminate segment A"
+        );
+
+        let seg_b = extract_callback_segment(&insns, matches[1].1, matches[1].0, &matches);
+        assert!(
+            seg_b.iter().any(|i| i.opcode == Opcode::Return),
+            "segment B must contain RETURN"
+        );
+        assert!(
+            !seg_b.iter().any(|i| i.opcode == Opcode::Sstore),
+            "segment B must NOT contain handler A's SSTORE"
+        );
+    }
+
+    #[test]
+    fn unknown_jumpdest_pc_returns_empty() {
+        let insns = disassemble(&synthetic_contract());
+        let seg = extract_callback_segment(&insns, 0x9999, [0; 4], &[]);
+        assert!(seg.is_empty(), "unknown PC must yield empty segment");
+    }
 }
