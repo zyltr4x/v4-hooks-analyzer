@@ -6,6 +6,7 @@ use crate::analyzer::risks::{
 };
 use colored::*;
 use comfy_table::{Cell, CellAlignment, Color, Table};
+use std::collections::HashMap;
 
 pub fn print_report(
     address: &str,
@@ -126,46 +127,7 @@ pub fn print_report(
     }
 
     // ── Bytecode-based Callback Detection ───────────────────
-    let mut detected: Vec<(&HookCallback, Vec<RiskFlag>)> = Vec::new();
-
-    for window in insns.windows(3) {
-        if window.len() < 3 {
-            continue;
-        }
-        if let Opcode::Push(n) = &window[0].opcode {
-            if *n == 4 && window[0].push_data.len() == 4 {
-                let sel: [u8; 4] = window[0].push_data[..4].try_into().unwrap_or([0; 4]);
-                if let Some(hook) = sel_map.get(&sel) {
-                    if !detected.iter().any(|(h, _)| h.name == hook.name) {
-                        if let Some((_, jumpdest)) =
-                            dispatcher_matches.iter().find(|(s, _)| *s == sel)
-                        {
-                            let segment = bytecode::extract_callback_segment(
-                                insns,
-                                *jumpdest,
-                                sel,
-                                &dispatcher_matches,
-                            );
-                            let flags = analyze_callback_segment(segment, hook.name, &sel);
-                            detected.push((*hook, flags));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Also check dispatcher matches
-    for (sel, jumpdest) in &dispatcher_matches {
-        if let Some(hook) = sel_map.get(sel) {
-            if !detected.iter().any(|(h, _)| h.name == hook.name) {
-                let segment =
-                    bytecode::extract_callback_segment(insns, *jumpdest, *sel, &dispatcher_matches);
-                let flags = analyze_callback_segment(segment, hook.name, sel);
-                detected.push((*hook, flags));
-            }
-        }
-    }
+    let detected = detect_bytecode_callbacks(insns, &sel_map, &dispatcher_matches);
 
     if !detected.is_empty() {
         println!(
@@ -397,4 +359,160 @@ pub fn print_report(
 
     println!("\n  {}", final_verdict.bold().white().on_black());
     println!("\n{:=^75}", "");
+}
+
+/// Bytecode-based callback detection.
+///
+/// Pass 1 scans PUSH4 immediates embedded anywhere in the code. A selector with
+/// a matching PUSH2 dispatcher entry is analyzed on its isolated handler
+/// segment; a selector with NO dispatcher match (different dispatch shapes:
+/// GT/binary-search dispatchers, jump tables, PUSH1/PUSH3 dests, ...) falls
+/// back to a whole-contract scan labeled with an Info flag instead of being
+/// silently dropped (v0.3 regression fix). Pass 2 picks up PUSH2 dispatcher
+/// entries whose selector never appeared as a PUSH4 immediate.
+fn detect_bytecode_callbacks(
+    insns: &[Instruction],
+    sel_map: &HashMap<[u8; 4], &'static HookCallback>,
+    dispatcher_matches: &[([u8; 4], usize)],
+) -> Vec<(&'static HookCallback, Vec<RiskFlag>)> {
+    let mut detected: Vec<(&'static HookCallback, Vec<RiskFlag>)> = Vec::new();
+
+    // Pass 1: PUSH4 immediates (selectors embedded anywhere in the code).
+    for window in insns.windows(3) {
+        let sel: [u8; 4] = match &window[0].opcode {
+            Opcode::Push(4) if window[0].push_data.len() == 4 => {
+                window[0].push_data[..4].try_into().unwrap_or([0; 4])
+            }
+            _ => continue,
+        };
+        let Some(hook) = sel_map.get(&sel) else {
+            continue;
+        };
+        if detected.iter().any(|(h, _)| h.name == hook.name) {
+            continue;
+        }
+        match dispatcher_matches.iter().find(|(s, _)| *s == sel) {
+            Some((_, jumpdest)) => {
+                let segment =
+                    bytecode::extract_callback_segment(insns, *jumpdest, sel, dispatcher_matches);
+                let flags = analyze_callback_segment(segment, hook.name, &sel);
+                detected.push((*hook, flags));
+            }
+            None => {
+                // Selector present via a non-PUSH2 dispatch shape:
+                // whole-contract fallback, labeled, never silently dropped.
+                let mut flags = analyze_callback_segment(insns, hook.name, &sel);
+                flags.push(RiskFlag {
+                    severity: Severity::Info,
+                    message: format!(
+                        "{}: no PUSH2 dispatcher entry found — \
+                         whole-contract scan, isolation unverified",
+                        hook.name
+                    ),
+                    pc: Some(window[0].pc),
+                });
+                detected.push((*hook, flags));
+            }
+        }
+    }
+
+    // Pass 2: dispatcher entries whose selector never appeared as PUSH4.
+    for (sel, jumpdest) in dispatcher_matches {
+        if let Some(hook) = sel_map.get(sel) {
+            if detected.iter().any(|(h, _)| h.name == hook.name) {
+                continue;
+            }
+            let segment =
+                bytecode::extract_callback_segment(insns, *jumpdest, *sel, dispatcher_matches);
+            let flags = analyze_callback_segment(segment, hook.name, sel);
+            detected.push((*hook, flags));
+        }
+    }
+
+    detected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::bytecode::disassemble;
+
+    /// Regression for HIGH 1: a selector embedded via a PUSH1-dest dispatch
+    /// shape (no PUSH2 dispatcher entry) must NOT be silently dropped.
+    #[test]
+    fn push4_selector_without_push2_dispatcher_is_not_dropped() {
+        let sel_map = build_selector_map();
+        let hook = sel_map.values().find(|h| h.name == "beforeSwap").unwrap();
+        let sel = hook.selector;
+
+        // PUSH4 <sel> EQ PUSH1 0x09 JUMPI | JUMPDEST SSTORE CALL RETURN
+        let mut code = Vec::new();
+        code.push(0x63); // PUSH4
+        code.extend_from_slice(&sel);
+        code.push(0x14); // EQ
+        code.push(0x60); // PUSH1
+        code.push(0x09); // dest = 0x09
+        code.push(0x57); // JUMPI
+        code.extend_from_slice(&[0x5b, 0x55, 0xf0, 0xf3]); // JUMPDEST SSTORE CALL RETURN
+
+        let insns = disassemble(&code);
+        let dispatcher_matches = find_dispatcher_jumpdests(&insns);
+        assert!(
+            dispatcher_matches.is_empty(),
+            "PUSH1-dest dispatch must not be captured as a PUSH2 dispatcher"
+        );
+
+        let detected = detect_bytecode_callbacks(&insns, &sel_map, &dispatcher_matches);
+        let entry = detected.iter().find(|(h, _)| h.name == "beforeSwap");
+        assert!(
+            entry.is_some(),
+            "beforeSwap must not be silently dropped without a PUSH2 dispatcher"
+        );
+        let (_, flags) = entry.unwrap();
+        assert!(
+            flags.iter().any(|f| f.severity == Severity::Info),
+            "fallback must carry the 'isolation unverified' Info label"
+        );
+        assert!(
+            flags.iter().any(|f| f.severity == Severity::High),
+            "whole-contract fallback must surface the SSTORE/CALL risks"
+        );
+    }
+
+    /// Isolated PUSH2-dispatch path must keep using the handler segment and
+    /// must NOT carry the unverified-Info label.
+    #[test]
+    fn push2_dispatcher_match_uses_isolated_segment_not_fallback() {
+        let sel_map = build_selector_map();
+        let hook = sel_map.values().find(|h| h.name == "beforeSwap").unwrap();
+        let sel = hook.selector;
+
+        // PUSH4 <sel> EQ PUSH2 0x000a JUMPI | JUMPDEST CALL RETURN
+        let mut code = Vec::new();
+        code.push(0x63); // PUSH4
+        code.extend_from_slice(&sel);
+        code.push(0x14); // EQ
+        code.push(0x61); // PUSH2
+        code.extend_from_slice(&[0x00, 0x0a]); // dest = 0x000a
+        code.push(0x57); // JUMPI
+        code.extend_from_slice(&[0x5b, 0xf0, 0xf3]); // JUMPDEST CALL RETURN
+
+        let insns = disassemble(&code);
+        let dispatcher_matches = find_dispatcher_jumpdests(&insns);
+        assert_eq!(
+            dispatcher_matches.len(),
+            1,
+            "PUSH2 dispatcher must be captured"
+        );
+
+        let detected = detect_bytecode_callbacks(&insns, &sel_map, &dispatcher_matches);
+        let (_, flags) = detected
+            .iter()
+            .find(|(h, _)| h.name == "beforeSwap")
+            .expect("beforeSwap must be detected via the PUSH2 dispatcher");
+        assert!(
+            flags.iter().all(|f| f.severity != Severity::Info),
+            "isolated path must not carry the unverified-Info label"
+        );
+    }
 }

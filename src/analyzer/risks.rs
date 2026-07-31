@@ -102,17 +102,15 @@ pub fn analyze_callback_segment(
     }
 
     // 4. Storage writes in Initialize callbacks
-    if callback_name.contains("Initialize") {
-        if has_sstore {
-            flags.push(RiskFlag {
-                severity: Severity::Medium,
-                message: format!(
-                    "{callback_name}: writes to storage — expected to be benign \
-                     but worth auditing"
-                ),
-                pc: sstore_pcs.first().copied(),
-            });
-        }
+    if callback_name.contains("Initialize") && has_sstore {
+        flags.push(RiskFlag {
+            severity: Severity::Medium,
+            message: format!(
+                "{callback_name}: writes to storage — expected to be benign \
+                 but worth auditing"
+            ),
+            pc: sstore_pcs.first().copied(),
+        });
     }
 
     // 5. DELEGATECALL = critical (proxy-like behavior)
@@ -237,11 +235,9 @@ pub fn scan_eip1967_proxy(insns: &[Instruction]) -> Vec<RiskFlag> {
 
     // Also count single DELEGATECALL (not in window context)
     for insn in insns {
-        if insn.opcode == Opcode::DelegateCall {
-            if !delegatecall_pcs.contains(&insn.pc) {
-                delegatecall_count += 1;
-                delegatecall_pcs.push(insn.pc);
-            }
+        if insn.opcode == Opcode::DelegateCall && !delegatecall_pcs.contains(&insn.pc) {
+            delegatecall_count += 1;
+            delegatecall_pcs.push(insn.pc);
         }
     }
 
@@ -249,11 +245,10 @@ pub fn scan_eip1967_proxy(insns: &[Instruction]) -> Vec<RiskFlag> {
         if has_eip1967_sload {
             flags.push(RiskFlag {
                 severity: Severity::High,
-                message: format!(
-                    "EIP-1967 proxy pattern detected: DELEGATECALL to implementation \
+                message: "EIP-1967 proxy pattern detected: DELEGATECALL to implementation \
                      loaded from a known upgrade slot — implementation can change \
-                     between scans (verdict is point-in-time only, do NOT cache)",
-                ),
+                     between scans (verdict is point-in-time only, do NOT cache)"
+                    .to_string(),
                 pc: delegatecall_pcs.first().copied(),
             });
         } else {

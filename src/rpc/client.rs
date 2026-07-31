@@ -41,6 +41,7 @@ pub async fn fetch_bytecode(rpc_url: &str, address: &str) -> Result<Vec<u8>> {
 }
 
 /// Fetch contract ABI from Etherscan.
+#[allow(dead_code)] // reserved for ABI-aware analysis; not wired in yet
 pub async fn fetch_abi(api_key: &str, address: &str, chain_id: u64) -> Result<String> {
     let base = match chain_id {
         1 => "https://api.etherscan.io",

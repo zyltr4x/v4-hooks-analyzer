@@ -164,11 +164,6 @@ pub fn detect_callbacks_from_address(address: &str) -> Vec<&'static HookCallback
     ALL_HOOKS.iter().filter(|h| flags & h.flag != 0).collect()
 }
 
-/// Get the raw flags value from a hook address.
-pub fn get_hook_flags(address: &str) -> u16 {
-    parse_address_flags(address)
-}
-
 /// Parse the lower 14 bits (hook flags) from an Ethereum address.
 ///
 /// The address is 20 bytes (40 hex chars); we extract only the last 4 hex

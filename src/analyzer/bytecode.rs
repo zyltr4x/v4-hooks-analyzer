@@ -270,13 +270,17 @@ pub fn is_storage_write(op: &Opcode) -> bool {
 
 /// Extract the isolated code path for a specific callback handler.
 ///
-/// Starting from the given jumpdest PC, collect all instructions until:
-/// - STOP, RETURN, REVERT, or INVALID (terminator)
+/// Starting from the given jumpdest PC, collect instructions until:
 /// - A JUMPDEST that is the known entry point of a *different* selector
+/// - A terminator (STOP/RETURN/REVERT/INVALID) that is a real handler exit —
+///   i.e. only padding/other terminators follow before the next sibling entry
 /// - End of instructions
 ///
-/// JUMPDESTs that are not known dispatcher targets (internal branches of
-/// the callback itself) do NOT terminate the segment.
+/// Internal terminators that are followed by more real code (e.g. the
+/// `REVERT` emitted for `if (x) revert; sstore(...); call(...); return`) do
+/// NOT truncate the segment, so operations after them are still analyzed.
+/// JUMPDESTs that are not known dispatcher targets (internal branches of the
+/// callback itself) do not terminate the segment.
 pub fn extract_callback_segment<'a>(
     insns: &'a [Instruction],
     jumpdest: usize,
@@ -298,19 +302,39 @@ pub fn extract_callback_segment<'a>(
 
     let mut i = start;
     while i < insns.len() {
-        let op = &insns[i].opcode;
-        if is_terminator(op) {
-            // Include the terminator, then stop.
-            i += 1;
+        // A sibling handler entry always ends this segment.
+        if other_entry_indices.contains(&i) {
             break;
         }
-        if other_entry_indices.contains(&i) {
+        let op = &insns[i].opcode;
+        // Terminators only end the segment when nothing but padding/other
+        // terminators follows before the next sibling entry (a real handler
+        // exit). An internal branch-exit terminator with more code after it
+        // must not truncate the segment.
+        if is_terminator(op) && !has_real_code_after(insns, i, &other_entry_indices) {
+            i += 1; // include the terminator
             break;
         }
         i += 1;
     }
 
     &insns[start..i]
+}
+
+/// Return true if any non-terminator instruction lies strictly between `idx`
+/// and the next sibling-handler entry (or the end of the instruction list).
+/// Used to tell a handler's real exit terminator apart from an internal
+/// branch-exit (REVERT/INVALID padding) that still has real code after it.
+fn has_real_code_after(insns: &[Instruction], idx: usize, sibling_entries: &[usize]) -> bool {
+    let end = sibling_entries
+        .iter()
+        .filter(|&&s| s > idx)
+        .min()
+        .copied()
+        .unwrap_or(insns.len());
+    insns[idx + 1..end]
+        .iter()
+        .any(|insn| !is_terminator(&insn.opcode))
 }
 
 /// Check if an opcode is a terminator (STOP, RETURN, REVERT, INVALID).
@@ -421,5 +445,65 @@ mod tests {
         let insns = disassemble(&synthetic_contract());
         let seg = extract_callback_segment(&insns, 0x9999, [0; 4], &[]);
         assert!(seg.is_empty(), "unknown PC must yield empty segment");
+    }
+
+    #[test]
+    fn internal_revert_is_followed_by_more_code() {
+        // Handler that mirrors `if (x) revert; sstore(...); call(...); return`:
+        // a branch-exit REVERT appears before the real handler body. The segment
+        // must NOT stop at the REVERT — SSTORE and CALL after it must be kept so
+        // risk analysis does not miss them (false negative).
+        // 0x00 JUMPDEST PUSH1 0 REVERT SSTORE CALL RETURN
+        let mut code = Vec::new();
+        code.push(0x5b); // JUMPDEST @0x00
+        code.extend_from_slice(&[0x60, 0x00]); // PUSH1 0
+        code.push(0xfd); // REVERT (internal branch-exit)
+        code.push(0x55); // SSTORE
+        code.push(0xf0); // CALL
+        code.push(0xf3); // RETURN
+
+        let insns = disassemble(&code);
+        let seg = extract_callback_segment(&insns, 0x00, [0xaa, 0xbb, 0xcc, 0x03], &[]);
+
+        assert!(
+            seg.iter().any(|i| i.opcode == Opcode::Sstore),
+            "SSTORE following an internal REVERT must be included in the segment"
+        );
+        assert!(
+            seg.iter().any(|i| i.opcode == Opcode::Call),
+            "CALL following an internal REVERT must be included in the segment"
+        );
+        assert!(
+            seg.iter().any(|i| i.opcode == Opcode::Revert),
+            "the internal REVERT itself should be part of the segment"
+        );
+        assert!(
+            seg.iter().any(|i| i.opcode == Opcode::Return),
+            "handler's real exit RETURN must be included"
+        );
+    }
+
+    #[test]
+    fn terminator_followed_only_by_padding_still_ends_segment() {
+        // A handler's real exit STOP followed by INVALID contract-end padding
+        // must end the segment at the STOP — the padding is not included.
+        // 0x00 JUMPDEST SSTORE STOP INVALID INVALID INVALID
+        let mut code = Vec::new();
+        code.push(0x5b); // JUMPDEST @0x00
+        code.push(0x55); // SSTORE
+        code.push(0x00); // STOP
+        code.push(0xfe); // INVALID padding
+        code.push(0xfe);
+        code.push(0xfe);
+
+        let insns = disassemble(&code);
+        let seg = extract_callback_segment(&insns, 0x00, [0xaa, 0xbb, 0xcc, 0x04], &[]);
+
+        assert!(seg.iter().any(|i| i.opcode == Opcode::Sstore));
+        assert!(seg.iter().any(|i| i.opcode == Opcode::Stop));
+        assert!(
+            seg.iter().filter(|i| i.opcode == Opcode::Invalid).count() == 0,
+            "trailing INVALID contract-end padding must be excluded"
+        );
     }
 }
