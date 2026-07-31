@@ -6,6 +6,15 @@ Analyzes deployed hook contracts on Ethereum mainnet — detects which V4 callba
 
 ## Features
 
+### v0.3.1
+- **No silent callback drop** — PUSH4-found selectors without a PUSH2
+  dispatcher entry now fall back to a labeled whole-contract scan
+  ("isolation unverified") instead of being discarded (regression fix)
+- **No segment truncation** — `extract_callback_segment` no longer cuts a
+  handler at an internal REVERT/INVALID branch-exit followed by real code
+- **Clippy-clean** — all `cargo clippy -- -D warnings` errors fixed
+- **+4 regression tests** (7 total)
+
 ### v0.3
 - **Per-callback bytecode isolation** — each detected callback's risk
   analysis now runs on its own isolated code path (from the dispatcher
