@@ -1,6 +1,6 @@
 [package]
 name = "v4-hooks-analyzer"
-version = "0.3.1"
+version = "1.0.0"
 edition = "2021"
 description = "CLI security analyzer for Uniswap V4 hook contracts"
 

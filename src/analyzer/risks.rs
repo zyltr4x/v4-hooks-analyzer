@@ -154,6 +154,19 @@ pub fn analyze_callback_segment(
         });
     }
 
+    // 8. Transient storage usage (EIP-1153 TLOAD/TSTORE)
+    let has_transient = opcode_set.contains(&Opcode::Tload) || opcode_set.contains(&Opcode::Tstore);
+    if has_transient {
+        flags.push(RiskFlag {
+            severity: Severity::Info,
+            message: format!(
+                "{callback_name}: uses transient storage (EIP-1153 TLOAD/TSTORE) \
+                 — standard V4 lock/accounting pattern"
+            ),
+            pc: None,
+        });
+    }
+
     if flags.is_empty() {
         flags.push(RiskFlag {
             severity: Severity::Low,
@@ -201,6 +214,11 @@ pub fn scan_eip1967_proxy(insns: &[Instruction]) -> Vec<RiskFlag> {
         0x88, 0x2f, 0xfc, 0x31, 0x5f, 0x20, 0x8d, 0x54, 0x4c, 0x99, 0xb7, 0x42, 0x17, 0xd3, 0x26,
         0x7f, 0xbf,
     ];
+    let eip1967_beacon_slot: [u8; 32] = [
+        0xa3, 0xf0, 0x8f, 0x59, 0x5a, 0x34, 0x21, 0x58, 0x47, 0x76, 0x19, 0x02, 0x0b, 0x72, 0x24,
+        0x4b, 0x56, 0x1d, 0xd0, 0xfa, 0x70, 0xb9, 0x2b, 0x58, 0x22, 0x29, 0x21, 0xb0, 0x61, 0x80,
+        0x43, 0x94,
+    ];
 
     let mut delegatecall_count = 0;
     let mut has_eip1967_sload = false;
@@ -221,7 +239,10 @@ pub fn scan_eip1967_proxy(insns: &[Instruction]) -> Vec<RiskFlag> {
                 s[..copy_len].copy_from_slice(&window[0].push_data[..copy_len]);
                 s
             };
-            if slot == eip1967_impl_slot_hash || slot == eip1967_admin_slot {
+            if slot == eip1967_impl_slot_hash
+                || slot == eip1967_admin_slot
+                || slot == eip1967_beacon_slot
+            {
                 has_eip1967_sload = true;
             }
         }

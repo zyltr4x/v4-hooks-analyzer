@@ -23,7 +23,11 @@ pub fn print_report(
     );
     println!(
         "{}",
-        "║         Uniswap V4 Hook Security Analyzer v0.3                   ║".cyan()
+        format!(
+            "║         Uniswap V4 Hook Security Analyzer v{:<23} ║",
+            env!("CARGO_PKG_VERSION")
+        )
+        .cyan()
     );
     println!(
         "{}",
@@ -437,36 +441,33 @@ mod tests {
     use super::*;
     use crate::analyzer::bytecode::disassemble;
 
-    /// Regression for HIGH 1: a selector embedded via a PUSH1-dest dispatch
-    /// shape (no PUSH2 dispatcher entry) must NOT be silently dropped.
+    /// Regression for HIGH 1: a selector embedded via non-standard dispatch
+    /// shape (no dispatcher entry) must NOT be silently dropped.
     #[test]
-    fn push4_selector_without_push2_dispatcher_is_not_dropped() {
+    fn push4_selector_without_dispatcher_is_not_dropped() {
         let sel_map = build_selector_map();
         let hook = sel_map.values().find(|h| h.name == "beforeSwap").unwrap();
         let sel = hook.selector;
 
-        // PUSH4 <sel> EQ PUSH1 0x09 JUMPI | JUMPDEST SSTORE CALL RETURN
+        // PUSH4 <sel> POP | SSTORE CALL RETURN
         let mut code = Vec::new();
         code.push(0x63); // PUSH4
         code.extend_from_slice(&sel);
-        code.push(0x14); // EQ
-        code.push(0x60); // PUSH1
-        code.push(0x09); // dest = 0x09
-        code.push(0x57); // JUMPI
-        code.extend_from_slice(&[0x5b, 0x55, 0xf0, 0xf3]); // JUMPDEST SSTORE CALL RETURN
+        code.push(0x50); // POP
+        code.extend_from_slice(&[0x55, 0xf0, 0xf3]); // SSTORE CALL RETURN
 
         let insns = disassemble(&code);
         let dispatcher_matches = find_dispatcher_jumpdests(&insns);
         assert!(
             dispatcher_matches.is_empty(),
-            "PUSH1-dest dispatch must not be captured as a PUSH2 dispatcher"
+            "Non-dispatcher selector usage must not be captured as a dispatcher"
         );
 
         let detected = detect_bytecode_callbacks(&insns, &sel_map, &dispatcher_matches);
         let entry = detected.iter().find(|(h, _)| h.name == "beforeSwap");
         assert!(
             entry.is_some(),
-            "beforeSwap must not be silently dropped without a PUSH2 dispatcher"
+            "beforeSwap must not be silently dropped without a dispatcher"
         );
         let (_, flags) = entry.unwrap();
         assert!(

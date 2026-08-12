@@ -11,18 +11,37 @@ use eyre::Result;
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // 1. Fetch bytecode from RPC
-    eprintln!("Fetching bytecode from {} ...", cli.rpc_url);
-    let bytecode = rpc::client::fetch_bytecode(&cli.rpc_url, &cli.address).await?;
+    // 1. Resolve RPC endpoint
+    let rpc_url = rpc::client::resolve_rpc_url(cli.rpc_url.as_deref(), cli.chain_id);
 
-    // 2. Disassemble
+    // 2. Fetch bytecode from RPC
+    if !cli.json {
+        eprintln!(
+            "Fetching bytecode for chain {} from {} ...",
+            cli.chain_id, rpc_url
+        );
+    }
+    let bytecode = rpc::client::fetch_bytecode(&rpc_url, &cli.address).await?;
+
+    // 3. Disassemble
     let insns = analyzer::bytecode::disassemble(&bytecode);
 
-    // 3. Detect callbacks from address flags
+    // 4. Detect callbacks from address flags
     let detected_flags = analyzer::callbacks::detect_callbacks_from_address(&cli.address);
 
-    // 4. Analyze and report
-    report::printer::print_report(&cli.address, bytecode.len(), &insns, &detected_flags);
+    // 5. Analyze and report (Console table or JSON)
+    if cli.json {
+        let json_output = report::json::generate_json_report(
+            &cli.address,
+            cli.chain_id,
+            bytecode.len(),
+            &insns,
+            &detected_flags,
+        );
+        println!("{json_output}");
+    } else {
+        report::printer::print_report(&cli.address, bytecode.len(), &insns, &detected_flags);
+    }
 
     Ok(())
 }

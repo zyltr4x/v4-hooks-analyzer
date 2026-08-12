@@ -65,6 +65,9 @@ pub enum Opcode {
     Timestamp,
     Number,
     Gaslimit,
+    Tload,
+    Tstore,
+    Mcopy,
     Unknown(u8),
 }
 
@@ -114,6 +117,10 @@ impl Opcode {
             0x59 => Opcode::Msize,
             0x5a => Opcode::Gas,
             0x5b => Opcode::Jumpdest,
+            0x5c => Opcode::Tload,
+            0x5d => Opcode::Tstore,
+            0x5e => Opcode::Mcopy,
+            0x5f => Opcode::Push(0),
             0xf0 => Opcode::Call,
             0xf1 => Opcode::Callcode,
             0xf2 => Opcode::DelegateCall,
@@ -171,6 +178,9 @@ impl fmt::Display for Opcode {
             Opcode::Msize => write!(f, "MSIZE"),
             Opcode::Gas => write!(f, "GAS"),
             Opcode::Jumpdest => write!(f, "JUMPDEST"),
+            Opcode::Tload => write!(f, "TLOAD"),
+            Opcode::Tstore => write!(f, "TSTORE"),
+            Opcode::Mcopy => write!(f, "MCOPY"),
             Opcode::Call => write!(f, "CALL"),
             Opcode::Callcode => write!(f, "CALLCODE"),
             Opcode::DelegateCall => write!(f, "DELEGATECALL"),
@@ -228,7 +238,7 @@ pub fn disassemble(bytecode: &[u8]) -> Vec<Instruction> {
     instructions
 }
 
-/// Scan for PUSH4 <selector> EQ PUSH2 <dest> JUMPI dispatcher patterns.
+/// Scan for PUSH4 <selector> EQ PUSH1..4 <dest> JUMPI dispatcher patterns.
 pub fn find_dispatcher_jumpdests(insns: &[Instruction]) -> Vec<([u8; 4], usize)> {
     let mut results = Vec::new();
 
@@ -240,13 +250,15 @@ pub fn find_dispatcher_jumpdests(insns: &[Instruction]) -> Vec<([u8; 4], usize)>
             if window[0].push_data.len() == 4 {
                 let sel: [u8; 4] = window[0].push_data[..4].try_into().unwrap();
                 if window[1].opcode == Opcode::Eq
-                    && matches!(window[2].opcode, Opcode::Push(2))
+                    && matches!(window[2].opcode, Opcode::Push(1..=4))
                     && window[3].opcode == Opcode::Jumpi
                 {
-                    if let Some(dest) = window[2].push_data.get(0..2) {
-                        let jumpdest = u16::from_be_bytes([dest[0], dest[1]]) as usize;
-                        results.push((sel, jumpdest));
+                    let dest_bytes = &window[2].push_data;
+                    let mut jumpdest: usize = 0;
+                    for &byte in dest_bytes {
+                        jumpdest = (jumpdest << 8) | (byte as usize);
                     }
+                    results.push((sel, jumpdest));
                 }
             }
         }
@@ -505,5 +517,35 @@ mod tests {
             seg.iter().filter(|i| i.opcode == Opcode::Invalid).count() == 0,
             "trailing INVALID contract-end padding must be excluded"
         );
+    }
+
+    #[test]
+    fn disassembles_cancun_and_shanghai_opcodes() {
+        let code = vec![0x5c, 0x5d, 0x5e, 0x5f];
+        let insns = disassemble(&code);
+        assert_eq!(insns.len(), 4);
+        assert_eq!(insns[0].opcode, Opcode::Tload);
+        assert_eq!(insns[1].opcode, Opcode::Tstore);
+        assert_eq!(insns[2].opcode, Opcode::Mcopy);
+        assert_eq!(insns[3].opcode, Opcode::Push(0));
+    }
+
+    #[test]
+    fn dispatcher_captures_push1_and_push3_jumpdests() {
+        let sel_a: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+        let sel_b: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+        let mut code = Vec::new();
+        // PUSH4 sel_a EQ PUSH1 0x0f JUMPI
+        code.extend_from_slice(&[0x63, 0x11, 0x22, 0x33, 0x44, 0x14, 0x60, 0x0f, 0x57]);
+        // PUSH4 sel_b EQ PUSH3 0x000102 JUMPI
+        code.extend_from_slice(&[
+            0x63, 0x55, 0x66, 0x77, 0x88, 0x14, 0x62, 0x00, 0x01, 0x02, 0x57,
+        ]);
+
+        let insns = disassemble(&code);
+        let matches = find_dispatcher_jumpdests(&insns);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0], (sel_a, 0x0f));
+        assert_eq!(matches[1], (sel_b, 0x000102));
     }
 }

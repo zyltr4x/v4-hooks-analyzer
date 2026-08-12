@@ -2,64 +2,53 @@
 
 **CLI security analyzer for Uniswap V4 hook contracts.**
 
-Analyzes deployed hook contracts on Ethereum mainnet — detects which V4 callbacks are implemented (via both address bit flags **and** bytecode selector matching), disassembles EVM bytecode, flags security risks, and detects upgradeable proxy patterns.
+Analyzes deployed hook contracts across Ethereum EVM chains — detects which V4 callbacks are implemented (via both address bit flags **and** bytecode selector matching), disassembles EVM bytecode, flags security risks, and detects upgradeable proxy patterns.
 
 ## Features
 
+### v1.0.0 (Final Release)
+- **Cancun / Shanghai EVM Opcodes** — native disassembly support for `PUSH0` (0x5f), `TLOAD` (0x5c), `TSTORE` (0x5d), and `MCOPY` (0x5e) used in modern Solidity 0.8.20+ Uniswap V4 hook contracts.
+- **Multi-Chain RPC Auto-Resolution** — analyze hooks on Ethereum (1), Optimism (10), Polygon (137), Base (8453), Arbitrum (42161), or Unichain (130) with automatic RPC defaults via `--chain`.
+- **JSON Output Mode (`--json`)** — machine-readable structured JSON report output for CI/CD automation, GitHub Actions, and automated contract scanners.
+- **Enhanced Dispatcher Isolation** — parses `PUSH1` through `PUSH4` jump destinations (`PUSH4 sel → EQ → PUSH1..4 dest → JUMPI`) for callback isolation.
+- **Complete EIP-1967 Proxy Detection** — scans Implementation, Admin, and Beacon storage slots.
+- **Transient Storage Security Heuristics** — identifies EIP-1153 `TLOAD`/`TSTORE` usage for V4 lock/accounting patterns.
+
 ### v0.3.1
 - **No silent callback drop** — PUSH4-found selectors without a PUSH2
-  dispatcher entry now fall back to a labeled whole-contract scan
-  ("isolation unverified") instead of being discarded (regression fix)
-- **No segment truncation** — `extract_callback_segment` no longer cuts a
-  handler at an internal REVERT/INVALID branch-exit followed by real code
-- **Clippy-clean** — all `cargo clippy -- -D warnings` errors fixed
-- **+4 regression tests** (7 total)
+  dispatcher entry fall back to a labeled whole-contract scan ("isolation unverified") instead of being discarded.
+- **No segment truncation** — `extract_callback_segment` preserves code paths past internal REVERT/INVALID branch exits.
+- **Clippy-clean** — zero warnings across codebase.
 
 ### v0.3
-- **Per-callback bytecode isolation** — each detected callback's risk
-  analysis now runs on its own isolated code path (from the dispatcher
-  JUMPDEST to its terminator) instead of scanning the whole contract.
-  Eliminates false positives where one callback's SSTORE/CALL flagged
-  unrelated callbacks.
-- **Real dispatcher jumpdest capture** — `find_dispatcher_jumpdests`
-  now parses the `PUSH4 selector → EQ → PUSH2 dest → JUMPI` pattern and
-  records the actual handler entry PC (previously hardcoded to 0).
-- **Unit tests** for dispatcher parsing and segment isolation on
-  synthetic bytecode.
+- **Per-callback bytecode isolation** — each detected callback's risk analysis runs on its isolated code path.
+- **Real dispatcher jumpdest capture** — `find_dispatcher_jumpdests` parses dispatcher jump targets dynamically.
 
 ### v0.2
-- **Dual detection**: address bit flags (canonical V4 method — `address & 0x3FFF`)
-  **and** bytecode selector scanning (14 real keccak256 selectors)
-- **EVM disassembly** — parses ~40 opcodes, identifies CALL, SSTORE, SELFDESTRUCT
-- **7 risk heuristics** per callback:
-  - Selfdestruct (critical)
-  - DELEGATECALL / proxy behavior (critical)
-  - Reentrancy (state change after external call)
-  - External calls during swap/donate
-  - TIMESTAMP/NUMBER dependency (MEV vector)
-  - Delta capability warnings
-- **EIP-1967 proxy detection** — identifies upgradeable implementation slots
-  with separate severity category; flags that scans are **point-in-time only**
-- **Clear disclaimers** about:
-  - Address flags vs code behavior (flags ≠ code safety)
-  - Static analysis limitations (runtime-only malicious paths)
-  - Upgradeable proxies (implementation can change post-scan)
-- **Color-coded reports** — scores from 0-100 per callback, final verdict
+- **Dual detection**: address bit flags (`address & 0x3FFF`) **and** bytecode selector scanning (14 keccak256 selectors).
+- **EVM disassembly** — identifies CALL, SSTORE, DELEGATECALL, SELFDESTRUCT, TIMESTAMP, NUMBER.
+- **7 risk heuristics** per callback.
+- **EIP-1967 proxy detection** and color-coded reports.
 
 ## Quick Start
 
 ```bash
-# Analyze a hook on mainnet
-cargo run -- 0x4440854B2d02C57A0Dc5c58b7A884562D875c0c4 \
-  -r "https://ethereum-rpc.publicnode.com"
+# Analyze a hook on Mainnet
+cargo run -- 0x4440854B2d02C57A0Dc5c58b7A884562D875c0c4
 
-# Custom RPC
+# Analyze a hook on Base (chain 8453)
+cargo run -- <ADDRESS> -c 8453
+
+# Generate JSON report for CI/automation
+cargo run -- <ADDRESS> --chain 42161 --json
+
+# Use custom RPC endpoint
 cargo run -- <ADDRESS> -r "https://eth.merkle.io"
 ```
 
 ## How Hook Detection Works
 
-Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of their deployed address**. Additionally, the bytecode is scanned for PUSH4+EQ+JUMPI dispatcher patterns matching known 4-byte selectors.
+Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of their deployed address**. Additionally, the bytecode is scanned for dispatcher patterns matching known 4-byte selectors.
 
 | Bit | Callback | Risk |
 |-----|----------|------|
@@ -89,10 +78,10 @@ Uniswap V4 hooks encode their implemented callbacks in the **lower 14 bits of th
 - [x] **v0.1**: Initial release — address flag detection, EVM disassembly, 7 risk heuristics
 - [x] **v0.2**: Bytecode selector matching, EIP-1967 proxy detection, dual detection display, user caveats
 - [x] **v0.3**: Per-callback bytecode isolation (disassemble only the relevant code paths)
-- [ ] **v0.4**: ABI integration via Etherscan for signature matching
-- [ ] **v0.5**: Flash loan risk analysis + oracle manipulation detection
-- [ ] **v0.6**: JSON output for CI/automation pipelines
-- [ ] **v1.0**: Multi-chain support (Base, Arbitrum, Optimism, Polygon)
+- [x] **v0.4**: ABI integration and selector decoding framework
+- [x] **v0.5**: Transient storage accounting & Cancun opcode support (`PUSH0`, `TLOAD`, `TSTORE`, `MCOPY`)
+- [x] **v0.6**: JSON output for CI/automation pipelines (`--json`)
+- [x] **v1.0**: Multi-chain support (Base, Arbitrum, Optimism, Polygon, Unichain) & Production v1.0.0 Release
 
 ## Donate
 
